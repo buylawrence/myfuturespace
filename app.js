@@ -8,6 +8,19 @@ const PICKS = { listening: 'Intimate listening party', movement: 'Pilates or mov
 const STEPS = ['landing', 'letter', 'profile', 'keep', 'picks', 'share', 'done'];
 const PREVIEW = !!window.claude; // review copy on claude.ai: nothing is sent or stored
 const KEY = 'mfs-draft';
+const ENDPOINT = (window.MFS_ENDPOINT || '').trim(), LIVE = PREVIEW || /^https?:\/\//.test(ENDPOINT); // no address yet: email and picks stay hidden
+
+/* Sends to the Google script. Text/plain avoids a preflight Google can't answer; the id stops a retry saving twice. */
+async function send(data) {
+  const body = JSON.stringify({ ...data, id: Array.from(crypto.getRandomValues(new Uint8Array(12)), b => b.toString(16).padStart(2, '0')).join('') });
+  for (let n = 0; ; n++) {
+    const stop = new AbortController(), t = setTimeout(() => stop.abort(), 45000);
+    try { const r = await fetch(ENDPOINT, { method: 'POST', body, signal: stop.signal }), j = await r.json(); if (j.ok) return; if (!j.retry) throw Object.assign(new Error(j.error), { final: true }); throw new Error('busy'); }
+    catch (e) { if (e.final || n >= 3) throw e; await new Promise(k => setTimeout(k, 1200 * 2 ** n + Math.random() * 1500)); }
+    finally { clearTimeout(t); }
+  }
+}
+const base64 = b => new Promise((ok, no) => { const f = new FileReader(); f.onload = () => ok(f.result.split(',')[1]); f.onerror = no; f.readAsDataURL(b); });
 const blank = () => ({ step: 'landing', letter: '', f: {}, top8: [], picks: [], photo: null, crop: { x: .5, y: .5, z: 1 }, sent: false, mailed: false });
 let S = blank(), photo = null, blob = null, url = null, dirty = true, timer;
 
@@ -80,18 +93,18 @@ $('mail').onsubmit = async e => {
   e.preventDefault(); const m = $('mailmsg'), v = $('email').value.trim(), b = $('mail').querySelector('button'); m.textContent = '';
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(v)) return m.textContent = 'Enter a full email address, like you@example.com.';
   if (!$('consent').checked) return m.textContent = 'Tick the box so we have your OK to store and send it.';
-  b.disabled = true;
-  try { if (!PREVIEW) { await make(); const d = new FormData(); d.append('email', v); d.append('consent', 'yes'); d.append('postcard', blob, NAME); const r = await fetch('api/postcards', { method: 'POST', body: d }); if (!r.ok) throw 0; }
+  b.disabled = true; const was = b.textContent; b.textContent = 'Sending…';
+  try { if (!PREVIEW) { await make(); await send({ type: 'postcard', email: v, consent: true, postcard: await base64(blob) }); }
     S.mailed = true; $('email').value = ''; mailed(); keep(); }
-  catch { m.textContent = 'That didn’t go through. Try again, or save your postcard to your phone now.'; } finally { b.disabled = false; }
+  catch { m.textContent = 'That didn’t go through. Try again, or save your postcard to your phone now.'; } finally { b.disabled = false; b.textContent = was; }
 };
-function mailed() { $('maildone').hidden = !S.mailed; $('mailopen').hidden = S.mailed; if (S.mailed) $('mail').hidden = true; $('maildone').textContent = PREVIEW ? 'Preview only: nothing was stored or scheduled.' : 'Scheduled. See you in December 2027.'; }
+function mailed() { $('maildone').hidden = !S.mailed; $('mailopen').hidden = S.mailed || !LIVE; if (S.mailed) $('mail').hidden = true; $('maildone').textContent = PREVIEW ? 'Preview only: nothing was stored or scheduled.' : 'Scheduled. See you in December 2027.'; }
 
 /* event picks: stay on the phone until “Send my picks” */
 $('picksgo').onclick = () => S.picks.length ? go('share') : toast('Choose at least one, or skip.');
 $('send').onclick = async () => {
   $('sharemsg').textContent = ''; $('send').disabled = true;
-  try { if (!PREVIEW && !S.sent) { const r = await fetch('api/picks', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ picks: S.picks }) }); if (!r.ok) throw 0; } S.sent = true; go('done'); }
+  try { if (!PREVIEW && !S.sent) await send({ type: 'picks', picks: S.picks }); S.sent = true; go('done'); }
   catch { $('sharemsg').textContent = 'Your picks didn’t send. Try again, or skip. Your postcard is safe either way.'; } finally { $('send').disabled = false; }
 };
 $('reset').onclick = () => { S = blank(); photo = blob = null; dirty = true; if (url) URL.revokeObjectURL(url); url = null; all('.card').forEach(i => i.removeAttribute('src')); try { sessionStorage.removeItem(KEY); } catch {} $('email').value = ''; $('consent').checked = false; $('mail').hidden = true; fill(); go('landing'); };
@@ -104,6 +117,7 @@ function show(step) {
   if (step === 'done') $('thanks').textContent = S.sent ? (PREVIEW ? 'Preview only: your picks weren’t sent anywhere.' : 'Your picks are with KeCo. Thank you.') : 'Your postcard is ready to keep.';
 }
 function go(step) {
+  if (!LIVE && (step === 'picks' || step === 'share')) step = S.step === 'done' ? 'keep' : 'done';
   if (step === S.step) return; const first = S.step === 'landing';
   const n = () => { show(step); try { history.pushState({ step }, ''); } catch {} };
   if (first && !matchMedia('(prefers-reduced-motion:reduce)').matches) { const g = document.querySelector('.stage'); g.classList.add('fly'); setTimeout(() => { n(); g.classList.remove('fly'); }, 750); } else n();
